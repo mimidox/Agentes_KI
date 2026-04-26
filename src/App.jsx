@@ -157,25 +157,56 @@ function ChatPanel({ dark, agent }) {
   const bottomRef = useRef();
 
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, typing]);
+//se actualizo la simulacion pero solo para agent_id: "agent_general_fcpn"
+  const send = async () => {
+  const text = input.trim();
+  if (!text) return;
 
-  const send = () => {
-    const text = input.trim();
-    if (!text) return;
-    const now = new Date();
-    const time = `${now.getHours()}:${String(now.getMinutes()).padStart(2, "0")}`;
-    setMessages(m => [...m, { id: Date.now(), role: "user", text, time }]);
-    setInput("");
-    setTyping(true);
-    setTimeout(() => {
-      setTyping(false);
-      setMessages(m => [...m, {
-        id: Date.now() + 1, role: "agent",
-        agent: agent?.name || "Asistente General FCPN",
-        text: "Gracias por tu consulta. Estoy procesando tu solicitud y te responderé en breve con la información más actualizada disponible en nuestros registros académicos.",
-        time: `${now.getHours()}:${String(now.getMinutes()).padStart(2, "0")}`,
-      }]);
-    }, 1800);
-  };
+  const now = new Date();
+  const time = `${now.getHours()}:${String(now.getMinutes()).padStart(2, "0")}`;
+
+  // mensaje del usuario
+  setMessages(m => [...m, { id: Date.now(), role: "user", text, time }]);
+  setInput("");
+  setTyping(true);
+
+  try {
+    const response = await fetch("http://127.0.0.1:8000/chat", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        agent_id: "agent_general_fcpn",
+        message: text,
+      }),
+    });
+
+    const data = await response.json();
+
+    setTyping(false);
+
+    setMessages(m => [...m, {
+      id: Date.now() + 1,
+      role: "agent",
+      agent: "Asistente General FCPN",
+      text: data.message,
+      cited: data.cited_documents?.[0]?.title,
+      time: `${now.getHours()}:${String(now.getMinutes()).padStart(2, "0")}`,
+    }]);
+
+  } catch (error) {
+    setTyping(false);
+    console.error(error);
+
+    setMessages(m => [...m, {
+      id: Date.now() + 1,
+      role: "agent",
+      text: "Error al conectar con el servidor",
+      time,
+    }]);
+  }
+};
 
   return (
     <div className={`flex flex-col flex-1 rounded-2xl border overflow-hidden min-w-0
