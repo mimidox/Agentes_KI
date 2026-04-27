@@ -5,57 +5,86 @@ export default {
   theme: {
     extend: {
       colors: {
-        // ── UMSA / FCPN Institutional Palette ─────────────────────────────
+        // ── Deep navy for dark mode backgrounds ─────────────────────────────
+        navy: {
+          950: "#060D1A",
+          900: "#0A1525",
+          850: "#0D1B2E",
+          800: "#102035",
+          750: "#142740",
+          700: "#172C47",
+          650: "#1B3350",
+          600: "#1F3A5C",
+          500: "#2C5278",
+          400: "#3D6A94",
+          300: "#5585AD",
+          200: "#7DACC8",
+        },
+        // ── Teal – primary accent, UMSA-adjacent ───────────────────────────
+        teal: {
+          300: "#8FD8CE",
+          400: "#66C9BC",
+          500: "#44B8A8",   // main accent
+          600: "#33A396",
+          700: "#27887C",
+        },
+        // ── Warm cream for light mode ────────────────────────────────────────
+        cream: {
+          50:  "#FAF8F4",
+          100: "#F4F0E8",
+          200: "#ECE6D8",
+          300: "#E2D9C6",
+          400: "#D5C9B0",
+          500: "#C4B598",
+        },
+        // ── Institutional red (UMSA) used for badges / alerts ───────────────
         umsa: {
-          // Deep navy backgrounds (portal tonos oscuros)
-          900: "#0d1520",   // Darkest background
-          800: "#0f1720",   // Page background (dark mode)
-          700: "#151e2b",   // Chat area background
-          600: "#1a2332",   // Panel background
-          500: "#1e2d3f",   // Message bubble / card
-          400: "#2a3a4e",   // Borders & dividers
-          300: "#3d5168",   // Muted text / icons
-
-          // Institutional green-teal (accento principal UMSA)
-          teal:        "#6BBBAE",   // Primary accent
-          tealDark:    "#5aaa9d",   // Hover state
-          tealLight:   "#8dd0c5",   // Light variant
-          tealMuted:   "#6BBBAE22", // Transparent fill
-
-          // Contraste / texto
-          white:  "#ffffff",
-          silver: "#c8d6e5",
-          muted:  "#7a8fa6",
-          dim:    "#4a5f74",
+          red:    "#C0372A",
+          redSoft:"#E05A4D",
+          gold:   "#C9A84C",
         },
       },
+
       fontFamily: {
-        sans: ["DM Sans", "Segoe UI", "system-ui", "sans-serif"],
-        mono: ["JetBrains Mono", "Fira Code", "monospace"],
+        sans: ["'Plus Jakarta Sans'", "'DM Sans'", "ui-sans-serif", "system-ui", "sans-serif"],
       },
-      borderRadius: {
-        "2xl": "1rem",
-        "3xl": "1.25rem",
-      },
-      animation: {
-        bounce: "bounce 1s infinite",
-        "fade-in": "fadeIn 0.2s ease-out",
-        "slide-up": "slideUp 0.25s ease-out",
-      },
+
       keyframes: {
+        fadeUp: {
+          "0%":   { opacity: "0", transform: "translateY(14px)" },
+          "100%": { opacity: "1", transform: "translateY(0)"    },
+        },
         fadeIn: {
           "0%":   { opacity: "0" },
           "100%": { opacity: "1" },
         },
-        slideUp: {
-          "0%":   { opacity: "0", transform: "translateY(8px)" },
-          "100%": { opacity: "1", transform: "translateY(0)" },
+        slideLeft: {
+          "0%":   { opacity: "0", transform: "translateX(-10px)" },
+          "100%": { opacity: "1", transform: "translateX(0)"     },
+        },
+        dotBounce: {
+          "0%, 100%": { transform: "translateY(0)",    opacity: "0.4" },
+          "50%":      { transform: "translateY(-6px)", opacity: "1"   },
+        },
+        shimmer: {
+          "0%":   { backgroundPosition: "-200% 0" },
+          "100%": { backgroundPosition: "200% 0"  },
         },
       },
+
+      animation: {
+        "fade-up":   "fadeUp 0.28s ease-out both",
+        "fade-in":   "fadeIn 0.2s ease-out both",
+        "slide-left":"slideLeft 0.25s ease-out both",
+        "dot":       "dotBounce 1.3s ease-in-out infinite",
+      },
+
       boxShadow: {
-        "umsa-glow": "0 0 20px 0 rgba(107, 187, 174, 0.15)",
-        "card-dark":  "0 4px 24px 0 rgba(0, 0, 0, 0.4)",
-        "card-light": "0 4px 16px 0 rgba(0, 0, 0, 0.08)",
+        "glow-teal": "0 0 22px rgba(68,184,168,0.18)",
+        "card-dark": "0 4px 28px rgba(0,0,0,0.45)",
+        "card-light":"0 2px 14px rgba(0,0,0,0.07)",
+        "header":    "0 1px 0 rgba(0,0,0,0.06)",
+        "ring-teal": "0 0 0 3px rgba(68,184,168,0.2)",
       },
     },
   },

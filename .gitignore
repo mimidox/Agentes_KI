@@ -1,0 +1,29 @@
+#env files
+.env
+.env.local
+#logs
+logs
+*.log
+#node modules
+node_modules
+#dist
+dist
+#buildbuild
+#coverage 
+coverage
+#temp files
+*.tmp
+#IDE files
+.idea
+.vscode
+#OS files
+.DS_Store
+Thumbs.db
+#py cache
+__pycache__
+*.pyc
+#environment folder
+env/
+#virtual environment
+venv/
+.venv/
