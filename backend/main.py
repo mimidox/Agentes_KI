@@ -1,501 +1,607 @@
 """
 FCPN - UMSA · Sistema de Asistencia Académica
-FastAPI Backend — main.py
+FastAPI Backend — main.py  (v3 — Azure OpenAI + Azure AI Search)
+
+Flujo por petición:
+  1. POST /chat llega con el mensaje del usuario
+  2. Se buscan fragmentos relevantes en Azure AI Search (RAG)
+  3. Los fragmentos se inyectan como contexto en el prompt de Azure OpenAI
+  4. GPT-4o-mini genera la respuesta en español, citando documentos
+  5. Se devuelve la respuesta + documentos citados + followups al frontend
 
 Run:
-    pip install fastapi uvicorn pydantic
+    pip install -r requirements.txt
+    cp .env.example .env          # y rellena las claves
     uvicorn main:app --reload --port 8000
 
-Docs:
-    http://localhost:8000/docs   (Swagger UI)
-    http://localhost:8000/redoc  (ReDoc)
+Archivos estáticos:
+    Coloca los PDFs/DOCX en la carpeta  ./static/
+    Quedarán accesibles en  http://localhost:8000/static/<nombre_archivo>
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import os
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
+from azure.core.credentials import AzureKeyCredential
+from azure.core.exceptions import HttpResponseError
+from azure.search.documents import SearchClient
+from azure.search.documents.models import QueryType, QueryAnswerType, QueryCaptionType
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from openai import AzureOpenAI
 from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings
 
-# ──────────────────────────────────────────────────────────────────────────────
-# App instance
-# ──────────────────────────────────────────────────────────────────────────────
+load_dotenv()
 
+# ─── Logging ──────────────────────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s │ %(name)s │ %(message)s",
+)
+log = logging.getLogger("fcpn.api")
+
+
+# ─── Settings ─────────────────────────────────────────────────────────────────
+class Settings(BaseSettings):
+    # Azure OpenAI
+    azure_openai_endpoint:   str = ""
+    azure_openai_key:        str = ""
+    azure_openai_deployment: str = "gpt-4o-mini"
+    azure_openai_api_version:str = "2024-08-01-preview"
+
+    # Azure AI Search
+    azure_search_endpoint:        str = ""
+    azure_search_key:             str = ""
+    azure_search_index:           str = "rag-1777354953412"
+    azure_search_semantic_config: str = ""
+    azure_search_top_k:           int = 5
+
+    # General
+    files_base_url: str = ""
+    cors_origins:   str = "http://localhost:5173,http://localhost:3000"
+
+    class Config:
+        env_file = ".env"
+        extra = "ignore"
+
+
+settings = Settings()
+CORS_ORIGINS = [o.strip() for o in settings.cors_origins.split(",")]
+
+
+# ─── Clientes Azure (singletons — se crean una vez al arrancar) ───────────────
+# Inicializar aquí evita el bug de `proxies` que ocurre cuando httpx>=0.28
+# crea el cliente dentro de un thread (asyncio.to_thread).
+
+_OPENAI_CLIENT: AzureOpenAI | None = None
+_SEARCH_CLIENT: SearchClient | None = None
+
+def _init_clients() -> None:
+    global _OPENAI_CLIENT, _SEARCH_CLIENT
+
+    if settings.azure_openai_endpoint and settings.azure_openai_key:
+        try:
+            _OPENAI_CLIENT = AzureOpenAI(
+                azure_endpoint=settings.azure_openai_endpoint,
+                api_key=settings.azure_openai_key,
+                api_version=settings.azure_openai_api_version,
+            )
+            log.info("Azure OpenAI cliente inicializado ✓ (deployment: %s)", settings.azure_openai_deployment)
+        except Exception as e:
+            log.error("No se pudo inicializar Azure OpenAI: %s", e)
+    else:
+        log.warning("Azure OpenAI no configurado — usando respuestas mock.")
+
+    if settings.azure_search_endpoint and settings.azure_search_key:
+        try:
+            _SEARCH_CLIENT = SearchClient(
+                endpoint=settings.azure_search_endpoint,
+                index_name=settings.azure_search_index,
+                credential=AzureKeyCredential(settings.azure_search_key),
+            )
+            log.info("Azure AI Search cliente inicializado ✓ (índice: %s)", settings.azure_search_index)
+        except Exception as e:
+            log.error("No se pudo inicializar Azure AI Search: %s", e)
+    else:
+        log.warning("Azure AI Search no configurado — sin recuperación de documentos.")
+
+_init_clients()
+
+
+# ─── App ──────────────────────────────────────────────────────────────────────
 app = FastAPI(
     title="FCPN Chat API",
-    description=(
-        "API REST para el sistema de asistencia académica multi-agente de la "
-        "Facultad de Ciencias Puras y Naturales (FCPN) de la UMSA. "
-        "Provee endpoints para gestión de agentes, conversación y recursos académicos."
-    ),
-    version="1.0.0",
-    contact={
-        "name": "Soporte Técnico FCPN",
-        "email": "soporte@fcpn.umsa.bo",
-    },
-    license_info={
-        "name": "Uso Institucional UMSA",
-    },
+    description="API para el sistema de asistencia académica FCPN-UMSA con Azure OpenAI + Azure AI Search.",
+    version="3.0.0",
     openapi_tags=[
-        {"name": "agents",    "description": "Gestión de agentes de IA disponibles."},
-        {"name": "chat",      "description": "Conversación con los agentes académicos."},
-        {"name": "resources", "description": "Recursos y archivos académicos."},
+        {"name": "agents",    "description": "Agentes de IA disponibles."},
+        {"name": "chat",      "description": "Conversación con los agentes."},
+        {"name": "resources", "description": "Archivos académicos."},
         {"name": "health",    "description": "Estado del servicio."},
     ],
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# ── Archivos estáticos ────────────────────────────────────────────────────────
+# Crea la carpeta si no existe para que FastAPI no falle al arrancar
+STATIC_DIR = Path(__file__).parent / "static"
+STATIC_DIR.mkdir(exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+log.info("Sirviendo archivos estáticos desde: %s", STATIC_DIR)
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Enums
-# ──────────────────────────────────────────────────────────────────────────────
 
-
+# ─── Enums y modelos ──────────────────────────────────────────────────────────
 class AgentType(str, Enum):
-    general = "general"
+    general  = "general"
     tramites = "tramites"
-    soporte = "soporte"
-
+    soporte  = "soporte"
 
 class MessageRole(str, Enum):
-    user = "user"
+    user  = "user"
     agent = "agent"
 
-
 class FileType(str, Enum):
-    pdf = "pdf"
-    docx = "docx"
-    xlsx = "xlsx"
+    pdf   = "pdf"
+    docx  = "docx"
+    xlsx  = "xlsx"
     image = "image"
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Pydantic Models — Agents
-# ──────────────────────────────────────────────────────────────────────────────
-
-
 class AgentCapability(BaseModel):
-    """Capacidad individual de un agente."""
-
-    id: str = Field(..., examples=["kardex_query"])
-    name: str = Field(..., examples=["Consulta de Kardex"])
-    description: str = Field(..., examples=["Permite consultar el kardex académico del estudiante."])
-
+    id: str
+    name: str
+    description: str
 
 class AgentOnboarding(BaseModel):
-    """Información de onboarding que el agente puede explicar al usuario."""
-
-    welcome_message: str = Field(
-        ...,
-        examples=["Bienvenido al Asistente General FCPN. Puedo ayudarte con información académica."],
-    )
-    suggested_questions: list[str] = Field(
-        default_factory=list,
-        examples=[["¿Cuáles son los requisitos de inscripción?", "¿Cómo consulto mi kardex?"]],
-    )
-    capabilities: list[AgentCapability] = Field(default_factory=list)
-
+    welcome_message: str
+    suggested_questions: list[str] = []
+    capabilities: list[AgentCapability] = []
 
 class Agent(BaseModel):
-    """Representación completa de un agente de IA."""
-
-    id: str = Field(..., examples=["agent_general_fcpn"])
-    name: str = Field(..., examples=["Asistente General FCPN"])
-    type: AgentType = Field(..., examples=[AgentType.general])
-    description: str = Field(..., examples=["Agente de propósito general para información académica."])
-    online: bool = Field(default=True, examples=[True])
-    avatar_url: str | None = Field(default=None, examples=["https://cdn.fcpn.umsa.bo/agents/general.png"])
+    id: str
+    name: str
+    type: AgentType
+    description: str
+    online: bool = True
     onboarding: AgentOnboarding
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-
 
 class AgentListResponse(BaseModel):
-    """Lista paginada de agentes disponibles."""
-
-    total: int = Field(..., examples=[3])
+    total: int
     agents: list[Agent]
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Pydantic Models — Chat
-# ──────────────────────────────────────────────────────────────────────────────
-
-
-class KardexEntry(BaseModel):
-    """Entrada del kardex académico de un estudiante (contexto para el agente)."""
-
-    subject_code: str = Field(..., examples=["MAT-301"])
-    subject_name: str = Field(..., examples=["Cálculo III"])
-    credit_hours: int = Field(..., ge=1, le=12, examples=[4])
-    grade: float | None = Field(default=None, ge=0, le=100, examples=[75.5])
-    semester: str = Field(..., examples=["2024-I"])
-    status: str = Field(..., examples=["Aprobado"])
-
-
-class StudentContext(BaseModel):
-    """Contexto del estudiante enviado al agente para personalizar la respuesta."""
-
-    student_id: str | None = Field(default=None, examples=["20210012345"])
-    career: str | None = Field(default=None, examples=["Ingeniería de Sistemas"])
-    semester_current: int | None = Field(default=None, ge=1, le=12, examples=[5])
-    kardex: list[KardexEntry] = Field(
-        default_factory=list,
-        description="Historial académico del estudiante (puede estar vacío si no autenticado).",
-    )
-
-
 class ChatMessage(BaseModel):
-    """Mensaje individual dentro de una conversación."""
-
     role: MessageRole
-    content: str = Field(..., min_length=1, examples=["¿Cuáles son los requisitos de inscripción?"])
+    content: str
     timestamp: datetime = Field(default_factory=datetime.utcnow)
-
 
 class ChatRequest(BaseModel):
-    """Solicitud de chat enviada por el frontend."""
-
-    agent_id: str = Field(..., examples=["agent_general_fcpn"])
-    message: str = Field(..., min_length=1, max_length=2000, examples=["¿Qué documentos necesito para la pre-inscripción?"])
-    history: list[ChatMessage] = Field(
-        default_factory=list,
-        description="Historial de la conversación actual (máximo 20 mensajes previos).",
-    )
-    student_context: StudentContext = Field(
-        default_factory=StudentContext,
-        description="Contexto opcional del estudiante para personalización.",
-    )
-    session_id: str | None = Field(default=None, examples=["sess_abc123xyz"])
-
+    agent_id:   str
+    message:    str = Field(..., min_length=1, max_length=2000)
+    history:    list[ChatMessage] = []
+    session_id: str | None = None
 
 class CitedDocument(BaseModel):
-    """Documento académico citado en la respuesta del agente."""
-
-    id: str = Field(..., examples=["doc_guia_inscripciones_2024"])
-    title: str = Field(..., examples=["Guía de Inscripciones 2024"])
-    page: int | None = Field(default=None, examples=[3])
-    excerpt: str | None = Field(default=None, examples=["Los requisitos para la pre-inscripción son..."])
-
+    id:      str
+    title:   str
+    page:    int | None = None
+    excerpt: str | None = None
 
 class ChatResponse(BaseModel):
-    """Respuesta generada por el agente de IA."""
-
-    session_id: str = Field(..., examples=["sess_abc123xyz"])
-    agent_id: str = Field(..., examples=["agent_general_fcpn"])
-    message: str = Field(..., examples=["De acuerdo con la Guía de Inscripciones 2024, los requisitos son: 1) Formulario 001..."])
-    role: MessageRole = Field(default=MessageRole.agent)
-    cited_documents: list[CitedDocument] = Field(default_factory=list)
-    suggested_followups: list[str] = Field(
-        default_factory=list,
-        examples=[["¿Dónde descargo el Formulario 001?", "¿Cuál es la fecha límite?"]],
-    )
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
-    tokens_used: int | None = Field(default=None, examples=[312])
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Pydantic Models — Resources
-# ──────────────────────────────────────────────────────────────────────────────
-
+    session_id:         str
+    agent_id:           str
+    message:            str
+    role:               MessageRole = MessageRole.agent
+    cited_documents:    list[CitedDocument] = []
+    suggested_followups:list[str] = []
+    timestamp:          datetime = Field(default_factory=datetime.utcnow)
 
 class AcademicFile(BaseModel):
-    """Archivo académico disponible para descarga o visualización."""
-
-    id: str = Field(..., examples=["file_guia_inscripciones"])
-    name: str = Field(..., examples=["Guia_de_Inscripciones_2024.pdf"])
-    display_name: str = Field(..., examples=["Guía de Inscripciones 2024"])
-    file_type: FileType = Field(..., examples=[FileType.pdf])
-    size_kb: int = Field(..., examples=[245])
-    category: str = Field(..., examples=["Inscripciones"])
-    view_url: str = Field(..., examples=["https://cdn.fcpn.umsa.bo/docs/guia_2024.pdf"])
-    download_url: str = Field(..., examples=["https://cdn.fcpn.umsa.bo/docs/guia_2024.pdf?dl=1"])
-    uploaded_at: datetime = Field(default_factory=datetime.utcnow)
-
+    id:           str
+    name:         str
+    display_name: str
+    file_type:    FileType
+    size_kb:      int
+    category:     str
+    view_url:     str
+    download_url: str
 
 class ResourcesResponse(BaseModel):
-    """Colección de recursos académicos agrupados por categoría."""
-
-    total: int = Field(..., examples=[6])
-    featured: list[AcademicFile] = Field(description="Archivos destacados (máximo 3).")
-    all_files: list[AcademicFile] = Field(description="Todos los archivos disponibles.")
+    total:     int
+    featured:  list[AcademicFile]
+    all_files: list[AcademicFile]
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Mock data (replace with DB layer in production)
-# ──────────────────────────────────────────────────────────────────────────────
-
+# ─── Datos estáticos ──────────────────────────────────────────────────────────
 _AGENTS: list[Agent] = [
     Agent(
-        id="agent_general_fcpn",
-        name="Asistente General FCPN",
+        id="agent_general_fcpn", name="Asistente General FCPN",
         type=AgentType.general,
-        description="Agente de propósito general para consultas sobre información académica, calendarios y procesos de la FCPN.",
+        description="Información general sobre la FCPN: inscripciones, calendarios, requisitos.",
         onboarding=AgentOnboarding(
-            welcome_message="¡Hola! Soy el Asistente General FCPN. ¿En qué puedo ayudarte hoy?",
+            welcome_message="¡Hola! Soy el Asistente General de la FCPN. Puedo ayudarte con información académica, inscripciones, fechas y más. ¿En qué puedo ayudarte hoy?",
             suggested_questions=[
-                "¿Cuáles son los requisitos de inscripción?",
-                "¿Cuándo comienza el semestre?",
-                "¿Cómo consulto mi kardex?",
+                "¿Cuáles son los requisitos para la pre-inscripción?",
+                "¿Cuándo comienza el semestre 2024-II?",
+                "¿Cómo consulto mi kardex académico?",
             ],
             capabilities=[
-                AgentCapability(id="inscriptions", name="Inscripciones", description="Requisitos y fechas de inscripción."),
+                AgentCapability(id="inscriptions", name="Inscripciones",       description="Requisitos y fechas."),
                 AgentCapability(id="calendar",     name="Calendario Académico", description="Fechas importantes del semestre."),
-                AgentCapability(id="kardex_query", name="Consulta de Kardex",   description="Consulta el historial académico del estudiante."),
+                AgentCapability(id="general",      name="Información General",  description="Cualquier consulta sobre la facultad."),
             ],
         ),
     ),
     Agent(
-        id="agent_tramites",
-        name="Trámites Académicos",
+        id="agent_tramites", name="Trámites Académicos",
         type=AgentType.tramites,
-        description="Especializado en orientar sobre trámites formales: certificaciones, cambios de carrera, convalidaciones.",
+        description="Certificaciones, cambios de carrera, convalidaciones y trámites formales.",
         onboarding=AgentOnboarding(
-            welcome_message="Hola, soy el agente de Trámites Académicos. Te ayudaré a gestionar tus trámites.",
+            welcome_message="Hola, soy el agente de Trámites Académicos. Te orientaré en certificaciones, cambios de carrera y cualquier gestión formal con la facultad.",
             suggested_questions=[
-                "¿Cómo solicito una certificación?",
-                "¿Cuál es el proceso de cambio de carrera?",
+                "¿Cómo solicito una certificación de estudios?",
+                "¿Cuál es el proceso para cambio de carrera?",
                 "¿Qué documentos necesito para convalidar materias?",
             ],
             capabilities=[
-                AgentCapability(id="certifications", name="Certificaciones", description="Solicitud de certificados y diplomas."),
-                AgentCapability(id="career_change",  name="Cambio de Carrera", description="Proceso y requisitos para cambio de carrera."),
+                AgentCapability(id="certifications", name="Certificaciones",   description="Solicitud de certificados y diplomas."),
+                AgentCapability(id="career_change",  name="Cambio de Carrera", description="Proceso y requisitos."),
             ],
         ),
     ),
     Agent(
-        id="agent_soporte",
-        name="Soporte Técnico",
+        id="agent_soporte", name="Soporte Técnico",
         type=AgentType.soporte,
-        description="Ayuda técnica para el sistema de información académica, SIA, y plataformas digitales de la UMSA.",
+        description="Problemas con el SIA, portales digitales y plataformas académicas de la UMSA.",
         onboarding=AgentOnboarding(
-            welcome_message="Soy el Agente de Soporte Técnico. Cuéntame tu problema y lo resolveremos juntos.",
+            welcome_message="Soy el Agente de Soporte Técnico de la FCPN. Cuéntame tu problema con los sistemas digitales y lo resolveremos juntos.",
             suggested_questions=[
                 "No puedo acceder al SIA, ¿qué hago?",
                 "¿Cómo recupero mi contraseña del portal?",
                 "El sistema no muestra mis notas correctamente.",
             ],
             capabilities=[
-                AgentCapability(id="sia_support",  name="Soporte SIA",       description="Problemas con el Sistema de Información Académica."),
-                AgentCapability(id="password_help", name="Recuperación de Contraseña", description="Ayuda para restablecer acceso al portal."),
+                AgentCapability(id="sia",      name="Soporte SIA",               description="Sistema de Información Académica."),
+                AgentCapability(id="password", name="Recuperación de Contraseña", description="Restablecer acceso al portal."),
             ],
         ),
     ),
 ]
 
-_FILES: list[AcademicFile] = [
-    AcademicFile(
-        id="file_guia",       name="Guia_de_Inscripciones_2024.pdf",  display_name="Guía de Inscripciones 2024",
-        file_type=FileType.pdf,  size_kb=245, category="Inscripciones",
-        view_url="https://cdn.fcpn.umsa.bo/docs/guia_2024.pdf",
-        download_url="https://cdn.fcpn.umsa.bo/docs/guia_2024.pdf?dl=1",
+# Followups sugeridos por tipo de agente
+_FOLLOWUPS: dict[AgentType, list[str]] = {
+    AgentType.general:  [
+        "¿Dónde descargo el Formulario 001?",
+        "¿Cuál es la fecha límite de inscripción?",
+        "¿Cómo realizo el comprobante de pago?",
+    ],
+    AgentType.tramites: [
+        "¿Cuánto tarda el proceso?",
+        "¿Puedo hacer el trámite de forma virtual?",
+        "¿Qué oficina debo visitar?",
+    ],
+    AgentType.soporte:  [
+        "¿Hay un número de soporte técnico al que pueda llamar?",
+        "¿Cuánto tarda en resolverse el problema?",
+        "¿Puedo usar el sistema desde el celular?",
+    ],
+}
+
+# Prompts de sistema por tipo de agente
+_SYSTEM_PROMPTS: dict[AgentType, str] = {
+    AgentType.general: (
+        "Eres el Asistente General de la Facultad de Ciencias Puras y Naturales (FCPN) "
+        "de la Universidad Mayor de San Andrés (UMSA) en La Paz, Bolivia. "
+        "Tu rol es ayudar a estudiantes de primer semestre de Informática con información académica clara y precisa. "
+        "Responde SIEMPRE en español, de forma amable y organizada. "
+        "Usa la información de los documentos proporcionados como contexto principal. "
+        "Cuando la respuesta lo amerite, usa listas numeradas, viñetas o tablas en Markdown para mayor claridad. "
+        "Si la información no está en los documentos, dilo claramente y sugiere contactar a la Facultad. "
+        "No inventes información. Cita los documentos cuando los uses."
     ),
-    AcademicFile(
-        id="file_form001",    name="Formulario_001_Inscripcion.docx", display_name="Formulario 001 — Inscripción",
-        file_type=FileType.docx, size_kb=35,  category="Inscripciones",
-        view_url="https://cdn.fcpn.umsa.bo/forms/form001.docx",
-        download_url="https://cdn.fcpn.umsa.bo/forms/form001.docx?dl=1",
+    AgentType.tramites: (
+        "Eres el agente especializado en Trámites Académicos de la FCPN-UMSA. "
+        "Tu rol es orientar a los estudiantes paso a paso en certificaciones, cambios de carrera, "
+        "convalidaciones y cualquier trámite formal con la facultad. "
+        "Responde SIEMPRE en español, de forma ordenada, preferiblemente con pasos numerados. "
+        "Usa la información de los documentos como base. Si el trámite requiere presencia física, indícalo. "
+        "No inventes plazos ni requisitos que no estén en los documentos."
     ),
-    AcademicFile(
-        id="file_calendar",   name="Calendario_Académico.pdf",        display_name="Calendario Académico 2024",
-        file_type=FileType.pdf,  size_kb=180, category="Calendarios",
-        view_url="https://cdn.fcpn.umsa.bo/docs/calendario_2024.pdf",
-        download_url="https://cdn.fcpn.umsa.bo/docs/calendario_2024.pdf?dl=1",
+    AgentType.soporte: (
+        "Eres el agente de Soporte Técnico de la FCPN-UMSA. "
+        "Tu rol es ayudar a estudiantes con problemas en el SIA (Sistema de Información Académica), "
+        "recuperación de contraseñas y uso de plataformas digitales de la UMSA. "
+        "Responde SIEMPRE en español, con instrucciones claras y paso a paso. "
+        "Si el problema requiere intervención del equipo de TI, indícalo y proporciona el contacto si lo tienes. "
+        "Sé paciente y claro, muchos usuarios son estudiantes de primer semestre."
     ),
-    AcademicFile(
-        id="file_reglamento", name="Reglamento_Academico.pdf",        display_name="Reglamento Académico FCPN",
-        file_type=FileType.pdf,  size_kb=512, category="Reglamentos",
-        view_url="https://cdn.fcpn.umsa.bo/docs/reglamento.pdf",
-        download_url="https://cdn.fcpn.umsa.bo/docs/reglamento.pdf?dl=1",
-    ),
-    AcademicFile(
-        id="file_plan",       name="Plan_de_Estudios_2024.pdf",       display_name="Plan de Estudios 2024",
-        file_type=FileType.pdf,  size_kb=320, category="Académico",
-        view_url="https://cdn.fcpn.umsa.bo/docs/plan_estudios.pdf",
-        download_url="https://cdn.fcpn.umsa.bo/docs/plan_estudios.pdf?dl=1",
-    ),
-    AcademicFile(
-        id="file_contactos",  name="Contactos_Docentes.xlsx",         display_name="Directorio de Docentes",
-        file_type=FileType.xlsx, size_kb=88,  category="Directorio",
-        view_url="https://cdn.fcpn.umsa.bo/docs/contactos.xlsx",
-        download_url="https://cdn.fcpn.umsa.bo/docs/contactos.xlsx?dl=1",
-    ),
-]
+}
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Routes — Agents
-# ──────────────────────────────────────────────────────────────────────────────
+def _file_urls(filename: str) -> tuple[str, str]:
+    """Genera URLs de vista y descarga para un archivo."""
+    base = settings.files_base_url.rstrip("/")
+    if base:
+        return f"{base}/{filename}", f"{base}/{filename}?dl=1"
+    # Archivos locales servidos por FastAPI /static
+    local = "http://localhost:8000/static"
+    return f"{local}/{filename}", f"{local}/{filename}"
 
 
-@app.get(
-    "/agents",
-    response_model=AgentListResponse,
-    tags=["agents"],
-    summary="Listar agentes disponibles",
-    description=(
-        "Retorna todos los agentes de IA activos en el sistema FCPN, "
-        "incluyendo su información de onboarding, capacidades y estado en línea. "
-        "Usa esta respuesta para poblar la lista lateral de agentes en el frontend."
-    ),
-)
+def _make_files() -> list[AcademicFile]:
+    rows = [
+        ("file_guia",       "Guia_de_Inscripciones_2024.pdf",  "Guía de Inscripciones 2024",   FileType.pdf,  245, "Inscripciones"),
+        ("file_form001",    "Formulario_001_Inscripcion.docx", "Formulario 001 — Inscripción", FileType.docx,  35, "Inscripciones"),
+        ("file_calendar",   "Calendario_Academico_2024.pdf",   "Calendario Académico 2024",     FileType.pdf,  180, "Calendarios"),
+        ("file_reglamento", "Reglamento_Academico.pdf",        "Reglamento Académico FCPN",     FileType.pdf,  512, "Reglamentos"),
+        ("file_plan",       "Plan_de_Estudios_2024.pdf",       "Plan de Estudios 2024",         FileType.pdf,  320, "Académico"),
+        ("file_contactos",  "Contactos_Docentes.xlsx",         "Directorio de Docentes",        FileType.xlsx,  88, "Directorio"),
+    ]
+    files = []
+    for fid, name, display, ftype, size, cat in rows:
+        view_url, download_url = _file_urls(name)
+        files.append(AcademicFile(
+            id=fid, name=name, display_name=display,
+            file_type=ftype, size_kb=size, category=cat,
+            view_url=view_url, download_url=download_url,
+        ))
+    return files
+
+_FILES = _make_files()
+
+
+# ─── RAG: Azure AI Search ─────────────────────────────────────────────────────
+def _retrieve_context(query: str) -> tuple[str, list[CitedDocument]]:
+    """
+    Busca fragmentos relevantes en Azure AI Search.
+    Devuelve (contexto_para_el_prompt, lista_de_documentos_citados).
+
+    Campos esperados en el índice:
+        id (key), title, content, category, page_number (opcional)
+    Si tus campos tienen otros nombres, ajusta el parámetro `select`.
+    """
+    if _SEARCH_CLIENT is None:
+        return "", []
+
+
+    try:
+        use_semantic = bool(settings.azure_search_semantic_config)
+        search_kwargs: dict[str, Any] = {
+            "search_text": query,
+            "top":         settings.azure_search_top_k,
+            "select":      ["id", "title", "content", "category", "page_number"],
+        }
+        if use_semantic:
+            search_kwargs.update(
+                query_type=QueryType.SEMANTIC,
+                semantic_configuration_name=settings.azure_search_semantic_config,
+                query_answer=QueryAnswerType.EXTRACTIVE,
+                query_answer_count=3,
+                query_caption=QueryCaptionType.EXTRACTIVE,
+            )
+
+        results = _SEARCH_CLIENT.search(**search_kwargs)
+
+        cited: list[CitedDocument] = []
+        context_blocks: list[str] = []
+
+        for r in results:
+            content  = (r.get("content") or "").strip()
+            title    = r.get("title") or r.get("id", "Documento")
+            doc_id   = r.get("id", "")
+            page     = r.get("page_number")
+
+            if not content:
+                continue
+
+            cited.append(CitedDocument(
+                id=doc_id, title=title,
+                page=int(page) if page is not None else None,
+                excerpt=(content[:300] + "…") if len(content) > 300 else content,
+            ))
+            context_blocks.append(
+                f"[Fuente: {title}{f', pág. {page}' if page else ''}]\n{content}"
+            )
+
+        context = "\n\n---\n\n".join(context_blocks)
+        return context, cited
+
+    except HttpResponseError as e:
+        log.error("Azure Search HTTP error: %s", e)
+        return "", []
+    except Exception as e:
+        log.error("Azure Search error: %s", e)
+        return "", []
+
+
+# ─── LLM: Azure OpenAI ────────────────────────────────────────────────────────
+def _call_openai(
+    system_prompt: str,
+    context: str,
+    history: list[ChatMessage],
+    user_message: str,
+) -> str:
+    """
+    Llama a Azure OpenAI GPT-4o-mini con:
+     - system_prompt  → instrucciones del agente
+     - context        → fragmentos recuperados por Azure AI Search
+     - history        → últimos turnos de la conversación
+     - user_message   → pregunta actual del estudiante
+    """
+    if _OPENAI_CLIENT is None:
+        return _mock_llm_response(user_message)
+
+
+    messages: list[dict] = []
+
+    # System: instrucciones del agente + contexto de documentos
+    system_content = system_prompt
+    if context:
+        system_content += (
+            "\n\n## Contexto de documentos académicos recuperados\n"
+            "Usa la siguiente información para responder. "
+            "Si la respuesta está en los documentos, cítalos explícitamente.\n\n"
+            + context
+        )
+    else:
+        system_content += (
+            "\n\nNo se encontraron documentos relevantes en el índice para esta consulta. "
+            "Responde con la información general que tengas y sugiere al estudiante "
+            "contactar directamente con la Facultad si necesita datos precisos."
+        )
+
+    messages.append({"role": "system", "content": system_content})
+
+    # Historial reciente (últimos 6 turnos = 3 pares pregunta-respuesta)
+    for msg in history[-6:]:
+        messages.append({
+            "role":    "user" if msg.role == MessageRole.user else "assistant",
+            "content": msg.content,
+        })
+
+    # Mensaje actual
+    messages.append({"role": "user", "content": user_message})
+
+    try:
+        response = _OPENAI_CLIENT.chat.completions.create(
+            model=settings.azure_openai_deployment,
+            messages=messages,
+            temperature=0.3,      # Baja temperatura → respuestas más precisas/consistentes
+            max_tokens=1000,
+            top_p=0.95,
+        )
+        return response.choices[0].message.content or ""
+    except Exception as e:
+        log.error("Azure OpenAI error: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Error al generar respuesta con Azure OpenAI: {e}",
+        )
+
+
+def _mock_llm_response(query: str) -> str:
+    """Respuesta mock cuando Azure OpenAI no está configurado (desarrollo local)."""
+    q = query.lower()
+    if any(w in q for w in ["inscripción", "inscripcion", "requisito", "pre-inscripción"]):
+        return (
+            "De acuerdo con la **Guía de Inscripciones 2024**, los requisitos para la pre-inscripción son:\n\n"
+            "1. Formulario 001 debidamente llenado\n"
+            "2. Fotocopia legalizada del título de bachiller\n"
+            "3. Comprobante de pago de la matrícula\n\n"
+            "Puedes descargar el Formulario 001 en el panel de documentos de la derecha."
+        )
+    if any(w in q for w in ["calendario", "fecha", "semestre"]):
+        return (
+            "Según el **Calendario Académico 2024**, el semestre II inicia el **5 de agosto** "
+            "y finaliza el **20 de diciembre**. El período de exámenes finales es del 9 al 20 de diciembre."
+        )
+    return (
+        "Estoy en modo de prueba sin conexión a Azure. "
+        "Cuando configures las claves en el `.env`, responderé con información real de los documentos de la FCPN."
+    )
+
+
+# ─── Routes — Agents ──────────────────────────────────────────────────────────
+@app.get("/agents", response_model=AgentListResponse, tags=["agents"],
+         summary="Listar agentes disponibles")
 async def list_agents(online_only: bool = False) -> AgentListResponse:
-    """
-    ### Parámetros
-    - **online_only**: Si `true`, filtra y retorna solo los agentes actualmente en línea.
-
-    ### Ejemplo de respuesta
-    Retorna una lista de agentes con su `onboarding` (mensaje de bienvenida,
-    preguntas sugeridas y capacidades) que el frontend puede usar para inicializar
-    la sesión de chat.
-    """
     agents = [a for a in _AGENTS if a.online] if online_only else _AGENTS
     return AgentListResponse(total=len(agents), agents=agents)
 
 
-@app.get(
-    "/agents/{agent_id}",
-    response_model=Agent,
-    tags=["agents"],
-    summary="Obtener agente por ID",
-    description="Retorna los detalles completos de un agente específico, incluyendo onboarding y capacidades.",
-)
+@app.get("/agents/{agent_id}", response_model=Agent, tags=["agents"],
+         summary="Obtener agente por ID")
 async def get_agent(agent_id: str) -> Agent:
     agent = next((a for a in _AGENTS if a.id == agent_id), None)
     if not agent:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Agente '{agent_id}' no encontrado.")
+        raise HTTPException(status_code=404, detail=f"Agente '{agent_id}' no encontrado.")
     return agent
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Routes — Chat
-# ──────────────────────────────────────────────────────────────────────────────
-
-
-@app.post(
-    "/chat",
-    response_model=ChatResponse,
-    tags=["chat"],
-    status_code=status.HTTP_200_OK,
-    summary="Enviar mensaje al agente",
-    description=(
-        "Envía un mensaje al agente especificado y recibe su respuesta generada. "
-        "El campo `history` permite mantener el contexto de la conversación. "
-        "El campo `student_context.kardex` permite personalizar la respuesta con el "
-        "historial académico del estudiante autenticado (Kardex). "
-        "Los documentos académicos relevantes se incluyen en `cited_documents`."
-    ),
-)
-async def chat(request: ChatRequest) -> ChatResponse:
+# ─── Routes — Chat ────────────────────────────────────────────────────────────
+@app.post("/chat", response_model=ChatResponse, tags=["chat"],
+          summary="Enviar mensaje al agente académico")
+async def chat(req: ChatRequest) -> ChatResponse:
     """
-    ### Flujo
-    1. Valida que el `agent_id` exista.
-    2. Construye el contexto del estudiante (kardex + historial).
-    3. Genera una respuesta basada en los documentos RAG de la FCPN.
-    4. Retorna la respuesta con documentos citados y preguntas de seguimiento.
-
-    ### Ejemplo de kardex en el contexto
-    ```json
-    {
-      "student_context": {
-        "student_id": "20210012345",
-        "career": "Ingeniería de Sistemas",
-        "kardex": [
-          { "subject_code": "MAT-301", "subject_name": "Cálculo III",
-            "credit_hours": 4, "grade": 75.5, "semester": "2024-I", "status": "Aprobado" }
-        ]
-      }
-    }
-    ```
+    Flujo completo RAG + LLM:
+    1. Busca fragmentos relevantes en Azure AI Search
+    2. Construye el prompt con ese contexto
+    3. Llama a Azure OpenAI GPT-4o-mini
+    4. Devuelve la respuesta + documentos citados + followups sugeridos
     """
-    agent = next((a for a in _AGENTS if a.id == request.agent_id), None)
+    agent = next((a for a in _AGENTS if a.id == req.agent_id), None)
     if not agent:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Agente '{request.agent_id}' no encontrado.")
+        raise HTTPException(status_code=404, detail=f"Agente '{req.agent_id}' no encontrado.")
 
-    # ── In production: call your LLM / RAG pipeline here ──
-    mock_reply = (
-        f"De acuerdo con la **Guía de Inscripciones 2024**, los requisitos son:\n\n"
-        f"1) Formulario 001,\n2) Fotocopia legalizada de título,\n3) Comprobante de pago.\n\n"
-        f"He citado el documento relevante para tu consulta sobre: «{request.message[:80]}»."
-    )
+    system_prompt = _SYSTEM_PROMPTS.get(agent.type, _SYSTEM_PROMPTS[AgentType.general])
+
+    # Ejecutar búsqueda y generación en hilo (son operaciones bloqueantes)
+    def _pipeline() -> tuple[str, list[CitedDocument]]:
+        context, cited = _retrieve_context(req.message)
+        answer = _call_openai(system_prompt, context, req.history, req.message)
+        return answer, cited
+
+    answer, cited_docs = await asyncio.to_thread(_pipeline)
+
+    session_id = req.session_id or f"sess_{abs(hash(req.message)) % 100_000:05d}"
+    followups  = _FOLLOWUPS.get(agent.type, [])
 
     return ChatResponse(
-        session_id=request.session_id or f"sess_{abs(hash(request.message))%100000:05d}",
-        agent_id=request.agent_id,
-        message=mock_reply,
-        cited_documents=[
-            CitedDocument(
-                id="file_guia",
-                title="Guía de Inscripciones 2024",
-                page=2,
-                excerpt="Los requisitos para la pre-inscripción son: Formulario 001...",
-            )
-        ],
-        suggested_followups=[
-            "¿Dónde descargo el Formulario 001?",
-            "¿Cuál es la fecha límite de inscripción?",
-            "¿Cómo realizo el comprobante de pago?",
-        ],
-        tokens_used=312,
+        session_id=session_id,
+        agent_id=req.agent_id,
+        message=answer,
+        cited_documents=cited_docs,
+        suggested_followups=followups,
     )
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Routes — Resources
-# ──────────────────────────────────────────────────────────────────────────────
-
-
-@app.get(
-    "/resources",
-    response_model=ResourcesResponse,
-    tags=["resources"],
-    summary="Obtener recursos y archivos académicos",
-    description=(
-        "Retorna la colección de archivos académicos disponibles para visualización y descarga. "
-        "El campo `featured` contiene los 3 archivos más relevantes para mostrar en el panel lateral. "
-        "El campo `all_files` contiene el catálogo completo para el dropdown de 'Más Archivos'."
-    ),
-)
+# ─── Routes — Resources ───────────────────────────────────────────────────────
+@app.get("/resources", response_model=ResourcesResponse, tags=["resources"],
+         summary="Obtener archivos académicos")
 async def get_resources(category: str | None = None) -> ResourcesResponse:
     """
-    ### Parámetros
-    - **category**: Filtra archivos por categoría (ej: `Inscripciones`, `Calendarios`, `Reglamentos`).
+    Retorna los archivos disponibles.
+    - featured   → primeros 3, para el panel de previsualización
+    - all_files  → catálogo completo
 
-    ### Uso en frontend
-    - `featured` → Lista visible de "Archivos para Descargar"
-    - `all_files` → Dropdown de "Más Archivos"
+    Los archivos se sirven desde /static/ localmente.
+    Para agregar un archivo: colócalo en la carpeta ./static/ y
+    añade una entrada en _FILES dentro de _make_files().
     """
     files = _FILES
     if category:
         files = [f for f in files if f.category.lower() == category.lower()]
-
-    return ResourcesResponse(
-        total=len(files),
-        featured=files[:3],
-        all_files=files,
-    )
+    return ResourcesResponse(total=len(files), featured=files[:3], all_files=files)
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Health check
-# ──────────────────────────────────────────────────────────────────────────────
-
-
-@app.get(
-    "/health",
-    tags=["health"],
-    summary="Estado del servicio",
-    description="Endpoint de comprobación de salud del API. Retorna 200 si el servicio está operativo.",
-)
+# ─── Health ───────────────────────────────────────────────────────────────────
+@app.get("/health", tags=["health"], summary="Estado del servicio")
 async def health() -> dict[str, Any]:
-    return {"status": "ok", "service": "FCPN Chat API", "version": "1.0.0", "timestamp": datetime.utcnow().isoformat()}
+    openai_ok = bool(settings.azure_openai_endpoint and settings.azure_openai_key)
+    search_ok = bool(settings.azure_search_endpoint and settings.azure_search_key)
+    static_files = [f.name for f in STATIC_DIR.iterdir() if not f.name.startswith(".")] if STATIC_DIR.exists() else []
+
+    return {
+        "status":       "ok",
+        "service":      "FCPN Chat API",
+        "version":      "3.0.0",
+        "azure_openai": "configured" if openai_ok else "mock_mode",
+        "azure_search": "configured" if search_ok else "no_docs",
+        "static_files": static_files,
+        "timestamp":    datetime.utcnow().isoformat(),
+    }
