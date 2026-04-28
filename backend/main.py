@@ -345,12 +345,12 @@ def _file_urls(filename: str) -> tuple[str, str]:
 
 def _make_files() -> list[AcademicFile]:
     rows = [
-        ("file_guia",       "Guia_de_Inscripciones_2024.pdf",  "Guía de Inscripciones 2024",   FileType.pdf,  245, "Inscripciones"),
-        ("file_form001",    "Formulario_001_Inscripcion.docx", "Formulario 001 — Inscripción", FileType.docx,  35, "Inscripciones"),
-        ("file_calendar",   "Calendario_Academico_2024.pdf",   "Calendario Académico 2024",     FileType.pdf,  180, "Calendarios"),
-        ("file_reglamento", "Reglamento_Academico.pdf",        "Reglamento Académico FCPN",     FileType.pdf,  512, "Reglamentos"),
-        ("file_plan",       "Plan_de_Estudios_2024.pdf",       "Plan de Estudios 2024",         FileType.pdf,  320, "Académico"),
-        ("file_contactos",  "Contactos_Docentes.xlsx",         "Directorio de Docentes",        FileType.xlsx,  88, "Directorio"),
+        ("file_guia",       "FORMULARIO_ESTUDIANTES_NUEVOS.pdf",  "Formulario para Estudiantes Nuevos",   FileType.pdf,  245, "Inscripciones"),
+        #("file_form001",    "Formulario_001_Inscripcion.docx", "Formulario 001 — Inscripción", FileType.docx,  35, "Inscripciones"),
+        ("file_calendar",   "HORARIOS_NUEVOS_2_2025.pdf",   "Horarios 2025",     FileType.pdf,  180, "Calendarios"),
+        #("file_reglamento", "Reglamento_Academico.pdf",        "Reglamento Académico FCPN",     FileType.pdf,  512, "Reglamentos"),
+        #("file_plan",       "Plan_de_Estudios_2024.pdf",       "Plan de Estudios 2024",         FileType.pdf,  320, "Académico"),
+        #("file_contactos",  "Contactos_Docentes.xlsx",         "Directorio de Docentes",        FileType.xlsx,  88, "Directorio"),
     ]
     files = []
     for fid, name, display, ftype, size, cat in rows:
